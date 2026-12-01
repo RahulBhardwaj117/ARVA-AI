@@ -19,3 +19,10 @@ postgres_data/
 
 # Temporary PowerPoint extraction used for template analysis
 .tmp-template-analysis-*/
+
+# Local report and presentation build/export directories
+.codex-doc-build/
+.codex-doc-output/
+.codex-ppt-build-*/
+.codex-ppt-output/
+ARVA_AI_Final_Year_Project_Presentation.pptx*

@@ -23,9 +23,10 @@ import {
   Radio,
   X,
 } from "lucide-react";
+import { QueryClientContext } from "@tanstack/react-query";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 
 import { logout } from "@/lib/api";
 import type { User } from "@/lib/types";
@@ -72,6 +73,7 @@ export function AppShell({
   const router = useRouter();
   const pathname = usePathname();
   const [navigationOpen, setNavigationOpen] = useState(false);
+  const queryClient = useContext(QueryClientContext);
   const clearSession = useAuthStore((state) => state.clearSession);
 
   useEffect(() => {
@@ -82,6 +84,7 @@ export function AppShell({
     try {
       await logout();
     } finally {
+      queryClient?.clear();
       clearSession();
       router.replace("/login");
     }

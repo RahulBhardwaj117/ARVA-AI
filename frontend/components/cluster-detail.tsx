@@ -39,21 +39,20 @@ interface ClusterDetailData {
 
 export function ClusterDetail({ clusterId }: { clusterId: string }) {
   const router = useRouter();
-  const { token, user, hydrated, hydrate } = useAuthStore();
+  const { user, hydrated, hydrate } = useAuthStore();
 
   useEffect(() => hydrate(), [hydrate]);
   useEffect(() => {
-    if (hydrated && !token) router.replace("/login");
-  }, [hydrated, router, token]);
+    if (hydrated && !user) router.replace("/login");
+  }, [hydrated, router, user]);
 
   const query = useQuery({
-    queryKey: ["cluster", clusterId, token],
-    queryFn: () =>
-      getPlatformData<ClusterDetailData>(`/clusters/${clusterId}`, token as string),
-    enabled: Boolean(token),
+    queryKey: ["cluster", clusterId],
+    queryFn: () => getPlatformData<ClusterDetailData>(`/clusters/${clusterId}`),
+    enabled: Boolean(user),
   });
 
-  if (!hydrated || !user || !token) {
+  if (!hydrated || !user) {
     return (
       <main className="dashboard-loading">
         <span className="brand-mark">A</span>

@@ -2493,6 +2493,53 @@ a {
   white-space: nowrap;
 }
 
+.panel-description {
+  margin: 0;
+  padding: var(--space-4) var(--space-6);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.candidate-plan-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.5fr) repeat(5, minmax(75px, auto)) auto auto;
+  padding: 13px var(--space-6);
+  align-items: center;
+  gap: var(--space-4);
+  border-top: 1px solid rgba(226, 232, 255, 0.055);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.candidate-plan-row > div {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.candidate-plan-row strong {
+  color: var(--color-text-primary);
+  text-transform: capitalize;
+}
+
+.candidate-plan-row small {
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+@media (max-width: 900px) {
+  .candidate-plan-row {
+    grid-template-columns: repeat(3, minmax(100px, 1fr));
+    gap: var(--space-3);
+  }
+
+  .candidate-plan-row > div {
+    grid-column: 1 / -1;
+  }
+}
+
 .experiment-results {
   display: grid;
   margin-top: var(--space-6);
@@ -3108,4 +3155,81 @@ a {
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.role-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: var(--space-4);
+  padding: 12px 16px;
+  border: 1px solid rgba(167, 139, 250, 0.24);
+  border-radius: var(--radius-md);
+  background: rgba(139, 92, 246, 0.06);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.ops-form-panel {
+  margin-bottom: var(--space-5);
+}
+
+.ops-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.ops-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ops-field label {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.ops-field input,
+.ops-field select {
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.ops-field select option {
+  background: #12131c;
+  color: #f4f4f8;
+}
+
+.ops-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.ops-check-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.ops-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
 }

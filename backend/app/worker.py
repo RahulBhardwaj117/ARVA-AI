@@ -32,7 +32,8 @@ def run() -> None:
                 ).all()
                 for simulation in simulations:
                     PlatformService(session, simulation.organization_id).tick(
-                        max(1, int(simulation.speed))
+                        max(1, int(simulation.speed)),
+                        require_running=True,
                     )
         except Exception:
             logger.exception("simulation_tick_failed")

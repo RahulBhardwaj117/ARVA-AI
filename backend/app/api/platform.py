@@ -58,6 +58,7 @@ class WorkloadCreate(BaseModel):
     deadline_minute: int | None = Field(default=None, ge=1)
     preemptible: bool = True
     checkpointable: bool = True
+    constraints: dict[str, object] = Field(default_factory=dict)
 
 
 class SimulationControl(BaseModel):
@@ -81,12 +82,33 @@ class DecisionAction(BaseModel):
     action: Literal["approve", "reject", "execute"]
 
 
+class PolicyWeightsSchema(BaseModel):
+    """Normalized objective weights inside policy rules."""
+
+    throughput: float = Field(default=0.30, ge=0.0, le=10.0)
+    cost: float = Field(default=0.20, ge=0.0, le=10.0)
+    energy: float = Field(default=0.15, ge=0.0, le=10.0)
+    sla: float = Field(default=0.25, ge=0.0, le=10.0)
+    fairness: float = Field(default=0.10, ge=0.0, le=10.0)
+
+
+class PolicyRulesSchema(BaseModel):
+    """Validated guardrail rules for a custom or preset policy."""
+
+    max_hourly_cost: float = Field(default=180.0, gt=0.0, le=100_000.0)
+    max_power_kw: float = Field(default=95.0, gt=0.0, le=100_000.0)
+    min_deadline_success: float = Field(default=0.9, ge=0.0, le=1.0)
+    allow_preemption: bool = True
+    allow_autonomous_low_risk: bool = True
+    weights: PolicyWeightsSchema = Field(default_factory=PolicyWeightsSchema)
+
+
 class PolicyCreate(BaseModel):
     """Versioned custom policy."""
 
     name: str = Field(min_length=3, max_length=120)
     description: str = Field(min_length=3, max_length=2000)
-    rules: dict[str, object]
+    rules: PolicyRulesSchema
     preset: str | None = None
 
 
@@ -273,7 +295,7 @@ def submit_workload(
         preemptible=payload.preemptible,
         checkpointable=payload.checkpointable,
         submitted_at=datetime.now(UTC),
-        constraints={"source": "api"},
+        constraints={**payload.constraints, "source": "api"},
     )
     session.add(workload)
     session.flush()
@@ -365,9 +387,35 @@ def retry_workload(
             code="INVALID_WORKLOAD_STATE",
             message="Only failed workloads can be retried.",
         )
+    checkpoint = session.scalar(
+        select(Checkpoint)
+        .where(Checkpoint.workload_id == workload.id, Checkpoint.valid.is_(True))
+        .order_by(Checkpoint.minute.desc())
+    )
+    workload.remaining_minutes = (
+        checkpoint.remaining_minutes if checkpoint else workload.duration_minutes
+    )
     workload.status = WorkloadStatus.QUEUED.value
     workload.node_id = None
     workload.cluster_id = None
+    constraints = dict(workload.constraints or {})
+    constraints.pop("failure_reason", None)
+    constraints["max_retries"] = max(
+        int(constraints.get("max_retries", 2)), workload.attempts + 1
+    )
+    workload.constraints = constraints
+    audit(
+        session,
+        user.organization_id,
+        actor=user,
+        action="workload.retried",
+        target_type="workload",
+        target_id=str(workload.id),
+        details={
+            "restored_from_checkpoint": checkpoint is not None,
+            "remaining_minutes": workload.remaining_minutes,
+        },
+    )
     session.commit()
     publish_event(
         user.organization_id,
@@ -390,9 +438,12 @@ def metrics_series(
         "running_workloads",
         "completed_workloads",
         "cost",
+        "hourly_cost_rate",
         "energy_kwh",
+        "power_kw",
         "sla_success",
         "active_incidents",
+        "failure_probability",
     ] = "gpu_utilization",
     limit: int = Query(default=120, ge=1, le=1000),
     platform: PlatformService = Depends(service),
@@ -531,7 +582,7 @@ def create_policy(
         description=payload.description,
         preset=payload.preset,
         version=(previous.version + 1) if previous else 1,
-        rules=payload.rules,
+        rules=payload.rules.model_dump(),
     )
     session.add(policy)
     session.flush()
@@ -555,6 +606,7 @@ def validate_policy(
 ) -> dict[str, Any]:
     required = {
         "estimated_cost": 0.0,
+        "power_kw": 0.0,
         "deadline_success": 1.0,
     }
     metrics = {**required, **payload.objective_values}
@@ -676,7 +728,15 @@ def recover_incident(
     incident = platform.get_entity(Incident, incident_id)
     if incident is None:
         raise not_found("incident")
-    return entity_dict(platform.recover(incident, user))
+    try:
+        recovered = platform.recover(incident, user)
+    except ValueError as exc:
+        raise APIError(
+            status_code=409,
+            code="INVALID_INCIDENT_STATE",
+            message=str(exc),
+        ) from exc
+    return entity_dict(recovered)
 
 
 @router.get("/experiments", tags=["experiments"])

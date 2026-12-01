@@ -72,7 +72,7 @@ export async function logout(): Promise<void> {
   await apiRequest<unknown>("/api/v1/auth/logout", { method: "POST" });
 }
 
-export function getCurrentUser(token: string): Promise<User> {
+export function getCurrentUser(token?: string): Promise<User> {
   return apiRequest<User>("/api/v1/auth/me", {}, token);
 }
 
@@ -84,13 +84,13 @@ export function getReadiness(): Promise<HealthResponse> {
   return apiRequest<HealthResponse>("/ready");
 }
 
-export function getPlatformData<T>(path: string, token: string): Promise<T> {
+export function getPlatformData<T>(path: string, token?: string): Promise<T> {
   return apiRequest<T>(`/api/v1${path}`, {}, token);
 }
 
 export function postPlatformAction<T>(
   path: string,
-  token: string,
+  token?: string,
   body: Record<string, unknown> = {},
 ): Promise<T> {
   return apiRequest<T>(
@@ -102,7 +102,7 @@ export function postPlatformAction<T>(
 
 export function patchPlatformAction<T>(
   path: string,
-  token: string,
+  token?: string,
   body?: Record<string, unknown>,
 ): Promise<T> {
   const hasBody = body && Object.keys(body).length > 0;

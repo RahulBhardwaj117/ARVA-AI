@@ -38,10 +38,12 @@ import {
 import { AppShell } from "@/components/app-shell";
 import {
   ApiError,
+  getCurrentUser,
   getPlatformData,
   patchPlatformAction,
   postPlatformAction,
 } from "@/lib/api";
+import { hasPermission } from "@/lib/permissions";
 import { useLiveUpdates } from "@/lib/use-live-updates";
 import { useAuthStore } from "@/stores/auth";
 
@@ -81,6 +83,10 @@ interface Summary {
   };
   cost: number;
   energy_kwh: number;
+  hourly_cost_rate?: number;
+  power_kw?: number;
+  carbon_kg_per_hr?: number;
+  active_policy?: string | null;
   sla_success: number;
   open_risks: number;
   critical_risks: number;
@@ -295,6 +301,7 @@ const tableFields: Record<ControlPageKind, Array<[string, string]>> = {
     ["task", "Task"],
     ["algorithm", "Algorithm"],
     ["version", "Version"],
+    ["metrics", "Evaluation"],
     ["status", "State"],
     ["updated_at", "Updated"],
   ],
@@ -340,13 +347,21 @@ function tone(value: unknown): string {
   if (["critical", "failed", "rejected", "open"].includes(normalized)) {
     return "danger";
   }
-  if (["high", "pending", "queued", "pending approval"].includes(normalized)) {
+  if (["high", "pending", "queued", "pending approval", "checkpointing"].includes(normalized)) {
     return "warning";
   }
   if (
-    ["healthy", "ready", "running", "completed", "active", "executed", "resolved"].includes(
-      normalized,
-    )
+    [
+      "healthy",
+      "ready",
+      "running",
+      "completed",
+      "active",
+      "approved",
+      "mitigated",
+      "executed",
+      "resolved",
+    ].includes(normalized)
   ) {
     return "success";
   }
@@ -393,6 +408,18 @@ function DataTable({
                     >
                       {display(value)} <ArrowRight size={13} />
                     </Link>
+                  ) : kind === "models" &&
+                    field === "metrics" &&
+                    value &&
+                    typeof value === "object" ? (
+                    (() => {
+                      const m = value as DataRecord;
+                      const cov =
+                        typeof m.coverage === "number"
+                          ? `${Math.round(m.coverage * 100)}%`
+                          : "—";
+                      return `MAE ${display(m.mae)} · RMSE ${display(m.rmse)} · Cov ${cov}`;
+                    })()
                   ) : (
                     display(value)
                   );
@@ -466,40 +493,67 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
   const config = pageConfig[kind];
   const router = useRouter();
   const queryClient = useQueryClient();
-  const { token, user, hydrated, hydrate, clearSession } = useAuthStore();
+  const { user, hydrated, hydrate, clearSession, setUser } = useAuthStore();
   const [notice, setNotice] = useState<{
     tone: "success" | "error";
     message: string;
   } | null>(null);
-  const liveState = useLiveUpdates(kind, token);
+  const [workloadName, setWorkloadName] = useState("Interactive fine-tuning request");
+  const [workloadType, setWorkloadType] = useState("fine_tuning");
+  const [workloadTeamId, setWorkloadTeamId] = useState("");
+  const [workloadGpus, setWorkloadGpus] = useState(2);
+  const [workloadMinVram, setWorkloadMinVram] = useState(48);
+  const [workloadDuration, setWorkloadDuration] = useState(90);
+  const [workloadPriority, setWorkloadPriority] = useState(80);
+  const [workloadDeadline, setWorkloadDeadline] = useState("");
+  const [workloadResidency, setWorkloadResidency] = useState("");
+  const [workloadPreemptible, setWorkloadPreemptible] = useState(true);
+  const [workloadCheckpointable, setWorkloadCheckpointable] = useState(true);
+
+  const [policyName, setPolicyName] = useState("");
+  const [policyDescription, setPolicyDescription] = useState("");
+  const [maxHourlyCost, setMaxHourlyCost] = useState(160);
+  const [maxPowerKw, setMaxPowerKw] = useState(85);
+  const [minDeadlineSuccess, setMinDeadlineSuccess] = useState(0.92);
+  const [allowPreemption, setAllowPreemption] = useState(true);
+  const [allowAutonomousLowRisk, setAllowAutonomousLowRisk] = useState(false);
+
+  const [experimentName, setExperimentName] = useState("Policy & scheduler comparison");
+  const [experimentSeed, setExperimentSeed] = useState(42);
+  const [selectedSchedulers, setSelectedSchedulers] = useState<string[]>([
+    "fifo",
+    "priority",
+    "fair_share",
+    "bin_packing",
+    "deadline_aware",
+    "arva_optimizer",
+  ]);
+
+  const liveState = useLiveUpdates(kind, Boolean(user));
 
   useEffect(() => {
     hydrate();
   }, [hydrate]);
 
   useEffect(() => {
-    if (hydrated && !token) router.replace("/login");
-  }, [hydrated, router, token]);
+    if (hydrated && !user) router.replace("/login");
+  }, [hydrated, router, user]);
 
   const primary = useQuery({
-    queryKey: ["control", config.primary, token],
-    queryFn: () => getPlatformData<unknown>(config.primary, token as string),
-    enabled: Boolean(token),
+    queryKey: ["control", config.primary],
+    queryFn: () => getPlatformData<unknown>(config.primary),
+    enabled: Boolean(user),
     refetchInterval: kind === "dashboard" || kind === "simulation" ? 5_000 : 20_000,
   });
   const secondary = useQuery({
-    queryKey: ["control", config.secondary, token],
-    queryFn: () =>
-      getPlatformData<unknown>(config.secondary as string, token as string),
-    enabled: Boolean(token && config.secondary),
+    queryKey: ["control", config.secondary],
+    queryFn: () => getPlatformData<unknown>(config.secondary as string),
+    enabled: Boolean(user && config.secondary),
     refetchInterval: kind === "dashboard" ? 5_000 : 30_000,
   });
 
   useEffect(() => {
-    if (
-      primary.error instanceof ApiError &&
-      [401, 403].includes(primary.error.status)
-    ) {
+    if (primary.error instanceof ApiError && primary.error.status === 401) {
       clearSession();
       router.replace("/login");
     }
@@ -516,14 +570,21 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       method?: "post" | "patch";
     }) =>
       method === "patch"
-        ? patchPlatformAction<unknown>(path, token as string, body)
-        : postPlatformAction<unknown>(path, token as string, body),
+        ? patchPlatformAction<unknown>(path, undefined, body)
+        : postPlatformAction<unknown>(path, undefined, body),
     onSuccess: async () => {
       setNotice({
         tone: "success",
         message: "Action completed and the control plane has refreshed.",
       });
       await queryClient.invalidateQueries({ queryKey: ["control"] });
+      if (kind === "settings") {
+        try {
+          setUser(await getCurrentUser());
+        } catch {
+          // Keep existing user state if profile refresh fails transiently.
+        }
+      }
     },
     onError: (error) => {
       setNotice({
@@ -539,7 +600,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
     [secondary.data],
   );
 
-  if (!hydrated || !token || !user) {
+  if (!hydrated || !user) {
     return (
       <main className="dashboard-loading">
         <span className="brand-mark">A</span>
@@ -553,6 +614,13 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
     );
   }
 
+  const canManageSim = hasPermission(user.role, "manage_simulation");
+  const canOperate = hasPermission(user.role, "operate_infrastructure");
+  const canSubmitWorkload = hasPermission(user.role, "submit_workload");
+  const canManageDecisions = hasPermission(user.role, "manage_decisions");
+  const canRunExperiments = hasPermission(user.role, "run_experiments");
+  const canManagePolicies = hasPermission(user.role, "manage_policies");
+
   const summary =
     kind === "dashboard" && primary.data && !Array.isArray(primary.data)
       ? (primary.data as Summary)
@@ -565,12 +633,41 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       : null;
   const isBusy = primary.isLoading || action.isPending;
 
+  function submitConfiguredWorkload() {
+    const teamId = workloadTeamId || String(secondaryRecords[0]?.id ?? "");
+    if (!teamId) return;
+    const constraints: Record<string, unknown> = {};
+    if (workloadResidency) {
+      constraints.data_residency = workloadResidency;
+    }
+    const parsedDeadline = workloadDeadline.trim() ? Number(workloadDeadline) : null;
+    action.mutate({
+      path: "/workloads",
+      body: {
+        name: workloadName.trim() || "Interactive fine-tuning request",
+        workload_type: workloadType,
+        team_id: teamId,
+        requested_gpus: Number(workloadGpus),
+        min_gpu_memory_gb: Number(workloadMinVram),
+        duration_minutes: Number(workloadDuration),
+        priority: Number(workloadPriority),
+        ...(parsedDeadline && Number.isFinite(parsedDeadline)
+          ? { deadline_minute: parsedDeadline }
+          : {}),
+        preemptible: workloadPreemptible,
+        checkpointable: workloadCheckpointable,
+        constraints,
+      },
+    });
+  }
+
   function renderActions() {
     if (kind === "forecasting") {
       return (
         <button
           className="ops-action primary"
-          disabled={action.isPending}
+          disabled={!canOperate || action.isPending}
+          title={canOperate ? undefined : "Requires infrastructure operator or administrator role"}
           onClick={() => action.mutate({ path: "/forecasts/run" })}
         >
           <Bot size={16} /> Run forecast pipeline
@@ -581,7 +678,8 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       return (
         <button
           className="ops-action primary"
-          disabled={action.isPending}
+          disabled={!canManageDecisions || action.isPending}
+          title={canManageDecisions ? undefined : "Requires infrastructure operator or administrator role"}
           onClick={() => action.mutate({ path: "/optimization/generate" })}
         >
           <Sparkles size={16} /> Generate alternatives
@@ -592,11 +690,16 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       return (
         <button
           className="ops-action primary"
-          disabled={action.isPending}
+          disabled={!canRunExperiments || !selectedSchedulers.length || action.isPending}
+          title={canRunExperiments ? undefined : "Requires researcher, engineer, operator, or administrator role"}
           onClick={() =>
             action.mutate({
               path: "/experiments",
-              body: { name: `Twin benchmark ${new Date().toLocaleTimeString()}` },
+              body: {
+                name: experimentName.trim() || `Twin benchmark ${new Date().toLocaleTimeString()}`,
+                schedulers: selectedSchedulers,
+                seed: Number(experimentSeed) || 42,
+              },
             })
           }
         >
@@ -605,25 +708,13 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       );
     }
     if (kind === "workloads") {
-      const team = secondaryRecords[0];
+      const hasTeam = Boolean(workloadTeamId || secondaryRecords[0]?.id);
       return (
         <button
           className="ops-action primary"
-          disabled={!team || action.isPending}
-          onClick={() =>
-            action.mutate({
-              path: "/workloads",
-              body: {
-                name: "Interactive fine-tuning request",
-                workload_type: "fine_tuning",
-                team_id: team?.id,
-                requested_gpus: 2,
-                min_gpu_memory_gb: 48,
-                duration_minutes: 90,
-                priority: 80,
-              },
-            })
-          }
+          disabled={!canSubmitWorkload || !hasTeam || action.isPending}
+          title={canSubmitWorkload ? undefined : "Requires engineer, researcher, operator, or administrator role"}
+          onClick={submitConfiguredWorkload}
         >
           <Zap size={16} /> Submit workload
         </button>
@@ -633,7 +724,8 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
       return (
         <button
           className="ops-action primary"
-          disabled={action.isPending}
+          disabled={!canManageSim || action.isPending}
+          title={canManageSim ? undefined : "Requires infrastructure operator or administrator role"}
           onClick={() =>
             action.mutate({ path: "/simulation/tick?minutes=10" })
           }
@@ -644,6 +736,17 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
     }
     return null;
   }
+
+  const pageActionPermitted =
+    (kind === "dashboard" && canManageSim) ||
+    (kind === "simulation" && canManageSim) ||
+    (kind === "forecasting" && canOperate) ||
+    (kind === "decisions" && canManageDecisions) ||
+    (kind === "experiments" && canRunExperiments) ||
+    (kind === "workloads" && canSubmitWorkload) ||
+    (kind === "policies" && canManagePolicies) ||
+    (kind === "settings" && canManagePolicies) ||
+    ["infrastructure", "nodes", "risks", "replay", "models", "audit"].includes(kind);
 
   return (
     <AppShell user={user}>
@@ -675,6 +778,15 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
             </button>
           </div>
         </section>
+
+        {!pageActionPermitted ? (
+          <div className="role-banner" role="status">
+            <ShieldCheck size={16} />
+            <span>
+              Signed in as <strong>{user.role.replaceAll("_", " ")}</strong> — mutation controls on this surface are disabled for your role.
+            </span>
+          </div>
+        ) : null}
 
         {notice ? (
           <div
@@ -739,7 +851,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               <Kpi
                 label="Simulated spend"
                 value={`$${summary.cost.toLocaleString()}`}
-                detail={`${summary.energy_kwh.toLocaleString()} kWh consumed`}
+                detail={`$${(summary.hourly_cost_rate ?? 0).toLocaleString()}/hr · ${(summary.power_kw ?? 0).toLocaleString()} kW · ${summary.energy_kwh.toLocaleString()} kWh`}
                 icon={CircleDollarSign}
                 accent="orange"
               />
@@ -818,7 +930,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
         {kind === "simulation" && summary ? (
           <section className="simulation-controls">
             <button
-              disabled={action.isPending}
+              disabled={!canManageSim || action.isPending}
               onClick={() =>
                 action.mutate({ path: "/simulation/control", body: { action: "start" } })
               }
@@ -826,7 +938,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               <Play size={16} /> Start
             </button>
             <button
-              disabled={action.isPending}
+              disabled={!canManageSim || action.isPending}
               onClick={() =>
                 action.mutate({ path: "/simulation/control", body: { action: "pause" } })
               }
@@ -834,7 +946,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               <Square size={15} /> Pause
             </button>
             <button
-              disabled={action.isPending}
+              disabled={!canManageSim || action.isPending}
               onClick={() =>
                 action.mutate({ path: "/simulation/control", body: { action: "step" } })
               }
@@ -842,7 +954,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               <StepForward size={16} /> Step
             </button>
             <button
-              disabled={action.isPending}
+              disabled={!canManageSim || action.isPending}
               onClick={() =>
                 action.mutate({
                   path: "/simulation/control",
@@ -853,7 +965,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               <Zap size={16} /> 8× speed
             </button>
             <button
-              disabled={action.isPending}
+              disabled={!canManageSim || action.isPending}
               onClick={() =>
                 action.mutate({ path: "/simulation/control", body: { action: "reset" } })
               }
@@ -865,7 +977,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
               (incident) => (
                 <button
                   className="incident-action"
-                  disabled={action.isPending}
+                  disabled={!canManageSim || action.isPending}
                   key={incident}
                   onClick={() =>
                     action.mutate({
@@ -902,7 +1014,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                           : "Policy-allowlisted low-risk actions may execute automatically."}
                   </p>
                   <button
-                    disabled={active || action.isPending}
+                    disabled={active || !canManagePolicies || action.isPending}
                     onClick={() =>
                       action.mutate({
                         path: `/settings/deployment-mode?mode=${mode}`,
@@ -915,6 +1027,315 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                 </article>
               );
             })}
+          </section>
+        ) : null}
+
+        {kind === "workloads" && canSubmitWorkload && secondaryRecords.length ? (
+          <section className="ops-panel ops-form-panel" aria-label="Custom workload submission">
+            <div className="panel-title">
+              <div>
+                <span>CUSTOM SUBMISSION</span>
+                <h2>Configure workload parameters</h2>
+              </div>
+            </div>
+            <div className="ops-form-grid">
+              <div className="ops-field">
+                <label htmlFor="wl-name">Workload name</label>
+                <input
+                  id="wl-name"
+                  type="text"
+                  value={workloadName}
+                  onChange={(e) => setWorkloadName(e.target.value)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-type">Type</label>
+                <select
+                  id="wl-type"
+                  value={workloadType}
+                  onChange={(e) => setWorkloadType(e.target.value)}
+                >
+                  <option value="fine_tuning">Fine tuning</option>
+                  <option value="llm_training">LLM training</option>
+                  <option value="real_time_inference">Real-time inference</option>
+                  <option value="batch_inference">Batch inference</option>
+                  <option value="embedding">Embedding</option>
+                  <option value="research_notebook">Research notebook</option>
+                </select>
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-team">Team</label>
+                <select
+                  id="wl-team"
+                  value={workloadTeamId || String(secondaryRecords[0]?.id ?? "")}
+                  onChange={(e) => setWorkloadTeamId(e.target.value)}
+                >
+                  {secondaryRecords.map((team) => (
+                    <option key={String(team.id)} value={String(team.id)}>
+                      {display(team.name)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-gpus">Requested GPUs</label>
+                <input
+                  id="wl-gpus"
+                  type="number"
+                  min={1}
+                  max={64}
+                  value={workloadGpus}
+                  onChange={(e) => setWorkloadGpus(Number(e.target.value) || 1)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-vram">Min GPU memory (GB)</label>
+                <select
+                  id="wl-vram"
+                  value={workloadMinVram}
+                  onChange={(e) => setWorkloadMinVram(Number(e.target.value))}
+                >
+                  <option value={24}>24 GB</option>
+                  <option value={48}>48 GB</option>
+                  <option value={80}>80 GB</option>
+                </select>
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-duration">Duration (min)</label>
+                <input
+                  id="wl-duration"
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={workloadDuration}
+                  onChange={(e) => setWorkloadDuration(Number(e.target.value) || 1)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-priority">Priority (1-100)</label>
+                <input
+                  id="wl-priority"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={workloadPriority}
+                  onChange={(e) => setWorkloadPriority(Number(e.target.value) || 50)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-deadline">Deadline minute (optional)</label>
+                <input
+                  id="wl-deadline"
+                  type="number"
+                  min={1}
+                  placeholder="Optional"
+                  value={workloadDeadline}
+                  onChange={(e) => setWorkloadDeadline(e.target.value)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="wl-residency">Data residency</label>
+                <select
+                  id="wl-residency"
+                  value={workloadResidency}
+                  onChange={(e) => setWorkloadResidency(e.target.value)}
+                >
+                  <option value="">Any region</option>
+                  <option value="us-east-1">us-east-1 (Atlas)</option>
+                  <option value="eu-north-1">eu-north-1 (Helios Green)</option>
+                  <option value="ap-south-1">ap-south-1 (Orion)</option>
+                </select>
+              </div>
+            </div>
+            <div className="ops-check-row">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={workloadPreemptible}
+                  onChange={(e) => setWorkloadPreemptible(e.target.checked)}
+                />
+                Preemptible
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={workloadCheckpointable}
+                  onChange={(e) => setWorkloadCheckpointable(e.target.checked)}
+                />
+                Checkpointable
+              </label>
+            </div>
+          </section>
+        ) : null}
+
+        {kind === "policies" && canManagePolicies ? (
+          <section className="ops-panel ops-form-panel" aria-label="Custom policy builder">
+            <div className="panel-title">
+              <div>
+                <span>POLICY AUTHORING</span>
+                <h2>Create versioned guardrail policy</h2>
+              </div>
+            </div>
+            <div className="ops-form-grid">
+              <div className="ops-field">
+                <label htmlFor="pol-name">Policy name</label>
+                <input
+                  id="pol-name"
+                  type="text"
+                  placeholder="e.g. Strict Green Cap"
+                  value={policyName}
+                  onChange={(e) => setPolicyName(e.target.value)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="pol-desc">Description</label>
+                <input
+                  id="pol-desc"
+                  type="text"
+                  placeholder="Enforce cost and power envelope"
+                  value={policyDescription}
+                  onChange={(e) => setPolicyDescription(e.target.value)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="pol-cost">Max hourly cost ($)</label>
+                <input
+                  id="pol-cost"
+                  type="number"
+                  min={1}
+                  value={maxHourlyCost}
+                  onChange={(e) => setMaxHourlyCost(Number(e.target.value) || 1)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="pol-power">Max power (kW)</label>
+                <input
+                  id="pol-power"
+                  type="number"
+                  min={1}
+                  value={maxPowerKw}
+                  onChange={(e) => setMaxPowerKw(Number(e.target.value) || 1)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="pol-sla">Min deadline success (0-1)</label>
+                <input
+                  id="pol-sla"
+                  type="number"
+                  step={0.01}
+                  min={0}
+                  max={1}
+                  value={minDeadlineSuccess}
+                  onChange={(e) => setMinDeadlineSuccess(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div className="ops-check-row">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={allowPreemption}
+                  onChange={(e) => setAllowPreemption(e.target.checked)}
+                />
+                Allow preemption
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={allowAutonomousLowRisk}
+                  onChange={(e) => setAllowAutonomousLowRisk(e.target.checked)}
+                />
+                Allow autonomous low-risk execution
+              </label>
+            </div>
+            <div className="ops-form-actions">
+              <button
+                type="button"
+                className="ops-action primary"
+                disabled={
+                  policyName.trim().length < 3 ||
+                  policyDescription.trim().length < 3 ||
+                  action.isPending
+                }
+                onClick={() => {
+                  action.mutate({
+                    path: "/policies",
+                    body: {
+                      name: policyName.trim(),
+                      description: policyDescription.trim(),
+                      rules: {
+                        max_hourly_cost: maxHourlyCost,
+                        max_power_kw: maxPowerKw,
+                        min_deadline_success: minDeadlineSuccess,
+                        allow_preemption: allowPreemption,
+                        allow_autonomous_low_risk: allowAutonomousLowRisk,
+                      },
+                    },
+                  });
+                  setPolicyName("");
+                  setPolicyDescription("");
+                }}
+              >
+                <ShieldCheck size={15} /> Create policy version
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        {kind === "experiments" && canRunExperiments ? (
+          <section className="ops-panel ops-form-panel" aria-label="Experiment configuration">
+            <div className="panel-title">
+              <div>
+                <span>BENCHMARK CONFIGURATION</span>
+                <h2>Select schedulers and replay seed</h2>
+              </div>
+            </div>
+            <div className="ops-form-grid">
+              <div className="ops-field">
+                <label htmlFor="exp-name">Experiment name</label>
+                <input
+                  id="exp-name"
+                  type="text"
+                  value={experimentName}
+                  onChange={(e) => setExperimentName(e.target.value)}
+                />
+              </div>
+              <div className="ops-field">
+                <label htmlFor="exp-seed">Seed</label>
+                <input
+                  id="exp-seed"
+                  type="number"
+                  value={experimentSeed}
+                  onChange={(e) => setExperimentSeed(Number(e.target.value) || 42)}
+                />
+              </div>
+            </div>
+            <div className="ops-check-row">
+              {[
+                "fifo",
+                "priority",
+                "fair_share",
+                "bin_packing",
+                "deadline_aware",
+                "arva_optimizer",
+              ].map((sched) => {
+                const checked = selectedSchedulers.includes(sched);
+                return (
+                  <label key={sched}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedSchedulers((prev) =>
+                          checked ? prev.filter((item) => item !== sched) : [...prev, sched],
+                        )
+                      }
+                    />
+                    {sched.replaceAll("_", " ")}
+                  </label>
+                );
+              })}
+            </div>
           </section>
         ) : null}
 
@@ -933,60 +1354,142 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
 
         {kind === "decisions" && primaryRecords.length ? (
           <section className="record-actions-grid">
-            {primaryRecords.slice(0, 6).map((decision) => (
-              <article key={String(decision.id)}>
-                <div>
-                  <span className={`data-pill tone-${tone(decision.status)}`}>
-                    {display(decision.status)}
+            {primaryRecords.slice(0, 6).map((decision) => {
+              const outcome =
+                decision.actual_outcome && typeof decision.actual_outcome === "object"
+                  ? (decision.actual_outcome as DataRecord)
+                  : null;
+              const canExecute =
+                user.organization.deployment_mode === "approval"
+                  ? decision.status === "approved"
+                  : ["approved", "recommended"].includes(String(decision.status));
+              return (
+                <article key={String(decision.id)}>
+                  <div>
+                    <span className={`data-pill tone-${tone(decision.status)}`}>
+                      {display(decision.status)}
+                    </span>
+                    <small>{Math.round(Number(decision.confidence ?? 0) * 100)}% confidence</small>
+                  </div>
+                  <h2>{display(decision.title)}</h2>
+                  <p>{display(decision.rationale)}</p>
+                  {outcome ? (
+                    <small>
+                      Outcome: {display(outcome.actions_executed)} placed
+                      {Number(outcome.actions_preempted ?? 0) > 0
+                        ? ` · ${display(outcome.actions_preempted)} preempted`
+                        : ""}
+                      {outcome.queue_depth_before !== undefined
+                        ? ` · Queue ${display(outcome.queue_depth_before)} → ${display(outcome.queue_depth_after)}`
+                        : ""}
+                      {outcome.hourly_cost_before !== undefined
+                        ? ` · $${display(outcome.hourly_cost_before)}/hr → $${display(outcome.hourly_cost_after)}/hr`
+                        : ""}
+                    </small>
+                  ) : null}
+                  <div>
+                    {decision.status === "pending_approval" ? (
+                      <button
+                        disabled={!canManageDecisions || action.isPending}
+                        onClick={() =>
+                          action.mutate({
+                            path: `/decisions/${String(decision.id)}/action`,
+                            body: { action: "approve" },
+                          })
+                        }
+                      >
+                        <CheckCircle2 size={14} /> Approve
+                      </button>
+                    ) : null}
+                    {canExecute ? (
+                      <button
+                        className="primary"
+                        disabled={!canManageDecisions || action.isPending}
+                        onClick={() =>
+                          action.mutate({
+                            path: `/decisions/${String(decision.id)}/action`,
+                            body: { action: "execute" },
+                          })
+                        }
+                      >
+                        <Play size={14} /> Execute
+                      </button>
+                    ) : null}
+                    {!["executed", "rejected"].includes(String(decision.status)) ? (
+                      <button
+                        disabled={!canManageDecisions || action.isPending}
+                        onClick={() =>
+                          action.mutate({
+                            path: `/decisions/${String(decision.id)}/action`,
+                            body: { action: "reject" },
+                          })
+                        }
+                      >
+                        Reject
+                      </button>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+          </section>
+        ) : null}
+
+        {kind === "decisions" && secondaryRecords.length ? (
+          <section className="ops-panel table-panel">
+            <div className="panel-title">
+              <div>
+                <span>ALGORITHM COMPARISON</span>
+                <h2>Candidate plans behind each decision</h2>
+              </div>
+              <span className="record-count">
+                {new Set(secondaryRecords.map((plan) => String(plan.decision_id))).size} decisions · {secondaryRecords.length} plans
+              </span>
+            </div>
+            <p className="panel-description">
+              Each decision selects one plan; the alternatives below show the
+              strategies actually evaluated for that decision. A selected plan
+              is marked, and the ARVA optimizer row includes its solver status.
+            </p>
+            {secondaryRecords.map((plan) => {
+              const decision = primaryRecords.find(
+                (record) => String(record.id) === String(plan.decision_id),
+              );
+              const objectives =
+                plan.objective_values && typeof plan.objective_values === "object"
+                  ? (plan.objective_values as DataRecord)
+                  : {};
+              return (
+                <article className="candidate-plan-row" key={String(plan.id)}>
+                  <div>
+                    <strong>{display(plan.strategy)}</strong>
+                    <small>{decision ? display(decision.title) : "Decision no longer in the current list"}</small>
+                  </div>
+                  <span className={`data-pill tone-${plan.feasible ? "success" : "danger"}`}>
+                    {plan.feasible ? "Feasible" : "Policy violation"}
                   </span>
-                  <small>{Math.round(Number(decision.confidence ?? 0) * 100)}% confidence</small>
-                </div>
-                <h2>{display(decision.title)}</h2>
-                <p>{display(decision.rationale)}</p>
-                <div>
-                  {decision.status === "pending_approval" ? (
-                    <button
-                      disabled={action.isPending}
-                      onClick={() =>
-                        action.mutate({
-                          path: `/decisions/${String(decision.id)}/action`,
-                          body: { action: "approve" },
-                        })
-                      }
-                    >
-                      <CheckCircle2 size={14} /> Approve
-                    </button>
+                  <span>Score {display(plan.score)}</span>
+                  <span>
+                    {display(objectives.jobs_placed)} jobs
+                    {Number(objectives.jobs_preempted ?? 0) > 0
+                      ? ` · ${display(objectives.jobs_preempted)} preempt`
+                      : ""}
+                  </span>
+                  <span>${display(objectives.hourly_cost_rate ?? objectives.estimated_cost)}/hr</span>
+                  <span>{display(objectives.power_kw ?? 0)} kW</span>
+                  <span>{display(objectives.carbon_kg ?? 0)} kgCO₂</span>
+                  <span>Deadline {display(objectives.deadline_success)}</span>
+                  {Array.isArray(plan.violations) && plan.violations.length ? (
+                    <small>{String(plan.violations[0])}</small>
+                  ) : objectives.solver_status ? (
+                    <small>Solver: {display(objectives.solver_status)}</small>
                   ) : null}
-                  {["approved", "recommended"].includes(String(decision.status)) ? (
-                    <button
-                      className="primary"
-                      disabled={action.isPending}
-                      onClick={() =>
-                        action.mutate({
-                          path: `/decisions/${String(decision.id)}/action`,
-                          body: { action: "execute" },
-                        })
-                      }
-                    >
-                      <Play size={14} /> Execute
-                    </button>
+                  {decision && String(decision.selected_plan_id) === String(plan.id) ? (
+                    <span className="winner-badge">Selected</span>
                   ) : null}
-                  {!["executed", "rejected"].includes(String(decision.status)) ? (
-                    <button
-                      disabled={action.isPending}
-                      onClick={() =>
-                        action.mutate({
-                          path: `/decisions/${String(decision.id)}/action`,
-                          body: { action: "reject" },
-                        })
-                      }
-                    >
-                      Reject
-                    </button>
-                  ) : null}
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </section>
         ) : null}
 
@@ -1003,7 +1506,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                 <p>{display(policy.description)}</p>
                 <pre>{JSON.stringify(policy.rules, null, 2)}</pre>
                 <button
-                  disabled={Boolean(policy.is_active) || action.isPending}
+                  disabled={Boolean(policy.is_active) || !canManagePolicies || action.isPending}
                   onClick={() =>
                     action.mutate({
                       path: `/policies/${String(policy.id)}/activate`,
@@ -1015,6 +1518,48 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                 </button>
               </article>
             ))}
+          </section>
+        ) : null}
+
+        {kind === "workloads" &&
+        primaryRecords.some((item) => item.status === "failed") ? (
+          <section className="record-actions-grid">
+            {primaryRecords
+              .filter((item) => item.status === "failed")
+              .slice(0, 6)
+              .map((workload) => {
+                const constraints =
+                  workload.constraints && typeof workload.constraints === "object"
+                    ? (workload.constraints as DataRecord)
+                    : {};
+                return (
+                  <article key={String(workload.id)}>
+                    <div>
+                      <span className="data-pill tone-danger">Failed</span>
+                      <small>Attempts: {display(workload.attempts)}</small>
+                    </div>
+                    <h2>{display(workload.name)}</h2>
+                    <p>
+                      {constraints.failure_reason
+                        ? String(constraints.failure_reason)
+                        : "Workload failed after reaching maximum retries."}
+                    </p>
+                    <div>
+                      <button
+                        className="primary"
+                        disabled={!canSubmitWorkload || action.isPending}
+                        onClick={() =>
+                          action.mutate({
+                            path: `/workloads/${String(workload.id)}/retry`,
+                          })
+                        }
+                      >
+                        <RefreshCw size={14} /> Retry workload
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
           </section>
         ) : null}
 
@@ -1031,7 +1576,7 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                 <h2>{display(incident.title)}</h2>
                 <p>{display(incident.details)}</p>
                 <button
-                  disabled={incident.status === "resolved" || action.isPending}
+                  disabled={incident.status === "resolved" || !canManageSim || action.isPending}
                   onClick={() =>
                     action.mutate({
                       path: `/incidents/${String(incident.id)}/recover`,
@@ -1100,10 +1645,13 @@ export function ControlPage({ kind }: { kind: ControlPageKind }) {
                   {asRecords(experiment.results).map((result) => (
                     <div key={String(result.scheduler)}>
                       <strong>{display(result.scheduler)}</strong>
-                      <span>Score {display(result.score)}</span>
+                      <span>
+                        Score {display(result.score)} · {result.feasible === false ? "Violation" : "Feasible"}
+                      </span>
                       <small>
                         {display(result.jobs_placed)} placed · $
-                        {display(result.estimated_cost)} · {display(result.energy_kwh)} kWh
+                        {display(result.hourly_cost_rate ?? result.estimated_cost)}/hr ·{" "}
+                        {display(result.power_kw ?? 0)} kW · {display(result.carbon_kg ?? 0)} kgCO₂
                       </small>
                     </div>
                   ))}

@@ -36,7 +36,7 @@ export function LoginForm() {
     setServerError(null);
     try {
       const response = await login(values);
-      setSession(response.access_token, response.user);
+      setSession(response.user);
       router.push("/dashboard");
     } catch (error) {
       setServerError(

@@ -12,6 +12,7 @@ from redis import RedisError
 from redis.asyncio import Redis
 from sqlalchemy import select
 
+from app.auth.permissions import Permission, role_has_permission
 from app.auth.tokens import decode_access_token
 from app.config import get_settings
 from app.database.session import SessionLocal
@@ -23,8 +24,19 @@ from app.services.platform import PlatformService
 router = APIRouter()
 
 
+def _extract_ws_token(websocket: WebSocket, query_token: str | None) -> str | None:
+    """Prefer HTTP-only session cookie or Authorization header over URL query token."""
+    cookie_token = websocket.cookies.get("arva_access_token")
+    if cookie_token:
+        return cookie_token
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return query_token
+
+
 def authenticate(token: str | None) -> User | None:
-    """Resolve a socket user from the same JWT contract as REST."""
+    """Resolve an active, authorized socket user from the same JWT contract as REST."""
     claims = decode_access_token(token or "")
     if claims is None:
         return None
@@ -36,6 +48,8 @@ def authenticate(token: str | None) -> User | None:
                 User.is_active.is_(True),
             )
         )
+        if user and not role_has_permission(user.role, Permission.VIEW_PLATFORM):
+            return None
         if user:
             session.expunge(user)
         return user
@@ -47,7 +61,7 @@ async def stream(
     producer: Callable[[PlatformService], Any],
 ) -> None:
     """Send reconnect-safe snapshots until the client disconnects."""
-    user = authenticate(token)
+    user = authenticate(_extract_ws_token(websocket, token))
     if user is None:
         await websocket.close(code=4401, reason="Authentication required")
         return
